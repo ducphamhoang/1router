@@ -693,6 +693,8 @@ export function Providers() {
               <td>
                 {provider.ready === false ? (
                   <span className="badge badge-warn">Needs setup</span>
+                ) : states[provider.id] === "needs_reauth" ? (
+                  <span className="badge badge-warn">Needs re-login</span>
                 ) : (
                   (states[provider.id] ?? "checking")
                 )}

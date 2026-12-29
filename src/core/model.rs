@@ -191,6 +191,9 @@ pub struct OAuthState {
     pub provider_data: serde_json::Value,
     pub pkce_verifier: Option<String>,
     pub oauth_state: Option<String>,
+    /// Set when a refresh was rejected permanently (login ended); cleared when
+    /// new tokens are stored. See migration 0013.
+    pub needs_reauth_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 

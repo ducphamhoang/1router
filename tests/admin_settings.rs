@@ -423,3 +423,80 @@ async fn commandcode_key_from_disk_is_refused_for_a_non_local_admin() {
     let body = json_body(resp).await;
     assert!(body["error"]["message"].as_str().unwrap().contains("only allowed from the machine itself"));
 }
+
+#[tokio::test]
+async fn dataset_prune_defaults_to_daily_and_patch_validates_and_persists() {
+    let (state, _dir) = test_state(SecretOrigin::SidecarFile).await;
+    let router = build_router(state);
+    let uri = "/admin/settings/dataset-prune";
+
+    let body = json_body(
+        router.clone().oneshot(request(Method::GET, uri, "initial", None)).await.unwrap(),
+    )
+    .await;
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["interval_hours"], 24);
+    assert_eq!(body["min_age_days"], 1);
+    assert_eq!(body["keep_original"], false);
+    assert!(body["last_run"].is_null());
+
+    let patched = router
+        .clone()
+        .oneshot(request(
+            Method::PATCH,
+            uri,
+            "initial",
+            Some(json!({"enabled": false, "interval_hours": 6})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::OK);
+    let body = json_body(patched).await;
+    assert_eq!((body["enabled"].clone(), body["interval_hours"].clone()), (json!(false), json!(6)));
+    assert_eq!(body["min_age_days"], 1, "unsent fields are left alone");
+
+    for bad in [json!({"interval_hours": 0}), json!({"min_age_days": 0}), json!({"interval_hours": 100000})] {
+        let r = router
+            .clone()
+            .oneshot(request(Method::PATCH, uri, "initial", Some(bad)))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+    let body = json_body(router.oneshot(request(Method::GET, uri, "initial", None)).await.unwrap()).await;
+    assert_eq!(body["interval_hours"], 6);
+}
+
+#[tokio::test]
+async fn dataset_prune_run_prunes_old_files_and_records_the_result() {
+    let (state, dir) = test_state(SecretOrigin::SidecarFile).await;
+    let pdir = dir.path().join("dataset-logs").join("prov");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let rec = |id: &str, n: usize| {
+        let msgs: Vec<_> = (0..n).map(|i| json!({"role": "user", "content": format!("m{i}")})).collect();
+        json!({
+            "request_id": id, "provider_id": "prov", "model": "m", "user_id": null,
+            "input_body": json!({"messages": msgs}).to_string(), "output_body": "{}"
+        })
+        .to_string()
+    };
+    let file = pdir.join("2020-01-01.jsonl");
+    std::fs::write(&file, format!("{}\n{}\n{}\n", rec("a", 1), rec("b", 2), rec("c", 3))).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(old).unwrap();
+
+    let router = build_router(state);
+    let ran = router
+        .clone()
+        .oneshot(request(Method::POST, "/admin/settings/dataset-prune/run", "initial", None))
+        .await
+        .unwrap();
+    assert_eq!(ran.status(), StatusCode::OK);
+    let body = json_body(ran).await;
+    assert_eq!(body["last_result"]["files_pruned"], 1);
+    assert_eq!(body["last_result"]["records_before"], 3);
+    assert_eq!(body["last_result"]["records_after"], 1);
+    assert!(body["last_run"].is_string());
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+    assert_eq!(body["last_result"]["stats_saved"], 3);
+}

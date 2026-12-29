@@ -31,6 +31,29 @@ pub async fn set_bool(db: &SqlitePool, name: &str, value: bool) -> anyhow::Resul
     Ok(())
 }
 
+/// Read a free-form string setting from the same key/value table.
+pub async fn get_string(db: &SqlitePool, name: &str) -> anyhow::Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar::<_, String>("SELECT value FROM server_secrets WHERE name = ?")
+            .bind(name)
+            .fetch_optional(db)
+            .await?,
+    )
+}
+
+/// Store a string setting, replacing an existing value for the same name.
+pub async fn set_string(db: &SqlitePool, name: &str, value: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO server_secrets (name, value) VALUES (?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+    )
+    .bind(name)
+    .bind(value)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::core::db::init_pool;

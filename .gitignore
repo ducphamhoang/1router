@@ -16,3 +16,6 @@ cookies*.txt
 *backup*.json
 *.pem
 graphify-out/
+
+# local autostart launcher (contains env/CF config)
+start-1router.ps1

@@ -301,11 +301,18 @@ fn usage_of(chat: &Value) -> Value {
     let u = &chat["usage"];
     let i = u["prompt_tokens"].as_i64().unwrap_or(0);
     let o = u["completion_tokens"].as_i64().unwrap_or(0);
-    json!({
+    let cached = u["prompt_tokens_details"]["cached_tokens"].as_i64().unwrap_or(0);
+    let mut out = json!({
         "input_tokens": i,
         "output_tokens": o,
         "total_tokens": u["total_tokens"].as_i64().unwrap_or(i + o),
-    })
+        // Responses clients (Codex) expect this field to always be present.
+        "input_tokens_details": { "cached_tokens": cached },
+    });
+    if let Some(r) = u["completion_tokens_details"]["reasoning_tokens"].as_i64() {
+        out["output_tokens_details"] = json!({ "reasoning_tokens": r });
+    }
+    out
 }
 
 /// Chat Completions JSON reply -> Responses object.
@@ -784,6 +791,20 @@ mod tests {
         let done = &last["response"]["output"][0];
         assert_eq!(done["namespace"], "agents");
         assert_eq!(done["name"], "spawn");
+    }
+
+    #[test]
+    fn usage_carries_cached_and_reasoning_tokens() {
+        let u = usage_of(&json!({"usage": {
+            "prompt_tokens": 100, "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 64},
+            "completion_tokens_details": {"reasoning_tokens": 7}
+        }}));
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 64);
+        assert_eq!(u["output_tokens_details"]["reasoning_tokens"], 7);
+        let u = usage_of(&json!({"usage": {"prompt_tokens": 1, "completion_tokens": 1}}));
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 0);
+        assert!(u.get("output_tokens_details").is_none());
     }
 
     #[test]

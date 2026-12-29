@@ -764,37 +764,140 @@ pub(crate) async fn discover_and_cache_models(
     state
         .discovered_models
         .insert(provider.id.clone(), models.clone());
+    persist_discovered_models(state).await;
     Ok(models)
 }
 
 /// Discovery timeout for background probes the caller never explicitly
-/// asked for (provider creation, startup warm-up) - independent of the
-/// shared http client's own connect/idle timeouts, which are tuned for real
-/// proxy traffic and can run 10s+. A bad/placeholder base_url shouldn't tie
-/// up a background task anywhere near that long.
-const BACKGROUND_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// asked for (provider creation, startup warm-up, periodic refresh) -
+/// independent of the shared http client's own timeouts, which are tuned for
+/// real proxy traffic. Generous enough for slow links / corporate proxies,
+/// still bounded so a bad base_url can't hang a task forever.
+const BACKGROUND_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Settings key (server_secrets table) holding the persisted discovery cache
+/// as JSON `{provider_id: [model, ...]}`, so `/v1/models` is populated right
+/// after a restart, before the first live fetch completes.
+const DISCOVERED_MODELS_SETTING: &str = "discovered_models_cache";
+
+/// Normal re-fetch cadence once every provider has been discovered
+/// successfully. Override with `ROUTER_MODELS_REFRESH_SECS`.
+const DEFAULT_REFRESH_SECS: u64 = 6 * 3600;
+/// First retry delay after a failed round; doubles up to the normal cadence.
+const RETRY_INITIAL_SECS: u64 = 30;
+
+/// One bounded discovery attempt that logs its outcome (these used to be
+/// swallowed silently, which made an empty `/v1/models` impossible to
+/// diagnose). Returns whether the provider's list is now fresh.
+async fn discover_logged(state: &AppState, provider: &Provider) -> bool {
+    match tokio::time::timeout(
+        BACKGROUND_DISCOVERY_TIMEOUT,
+        discover_and_cache_models(state, provider),
+    )
+    .await
+    {
+        Ok(Ok(models)) => {
+            tracing::info!(provider = %provider.id, count = models.len(), "model discovery ok");
+            true
+        }
+        Ok(Err(reason)) => {
+            tracing::warn!(provider = %provider.id, %reason, "model discovery failed");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(provider = %provider.id, "model discovery timed out");
+            false
+        }
+    }
+}
 
 fn spawn_bounded_discovery(state: AppState, provider: Provider) {
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(
-            BACKGROUND_DISCOVERY_TIMEOUT,
-            discover_and_cache_models(&state, &provider),
-        )
-        .await;
+        discover_logged(&state, &provider).await;
     });
 }
 
-/// Warms the discovered-models cache for every existing discoverable provider
-/// at boot, so `GET /v1/models` reflects providers that were
-/// created before this feature existed (or before the process last
-/// restarted, since the cache is in-memory only) without requiring each one
-/// to be manually re-fetched or recreated. Fire-and-forget per provider,
-/// same as the auto-fetch on creation - never blocks startup.
-pub fn warm_discovered_models_cache(state: &AppState) {
-    let snapshot = state.snapshot.load();
-    for provider in snapshot.providers.iter() {
-        spawn_bounded_discovery(state.clone(), provider.clone());
+async fn persist_discovered_models(state: &AppState) {
+    let map: std::collections::BTreeMap<String, Vec<String>> = state
+        .discovered_models
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    match serde_json::to_string(&map) {
+        Ok(json) => {
+            if let Err(e) =
+                crate::core::settings::set_string(&state.db, DISCOVERED_MODELS_SETTING, &json).await
+            {
+                tracing::warn!(error = %e, "could not persist discovered-models cache");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "could not serialize discovered-models cache"),
     }
+}
+
+/// Seeds the in-memory cache from the persisted copy (providers that no
+/// longer exist are dropped). Best-effort: a missing or corrupt value just
+/// means starting empty.
+pub async fn load_persisted_discovered_models(state: &AppState) {
+    let raw = match crate::core::settings::get_string(&state.db, DISCOVERED_MODELS_SETTING).await {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read persisted discovered-models cache");
+            return;
+        }
+    };
+    let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&raw)
+    else {
+        tracing::warn!("persisted discovered-models cache is corrupt; ignoring");
+        return;
+    };
+    let snapshot = state.snapshot.load();
+    for (id, models) in map {
+        if !models.is_empty() && snapshot.providers.iter().any(|p| p.id == id) {
+            state.discovered_models.insert(id, models);
+        }
+    }
+}
+
+/// Loads the persisted cache, then keeps every discoverable provider's model
+/// list fresh in the background: an immediate round at boot, retries with
+/// backoff (30s, 60s, ... up to the normal cadence) while any provider fails,
+/// and a re-fetch every 6h (`ROUTER_MODELS_REFRESH_SECS`) once all succeed so
+/// newly released models appear without a restart. Never blocks startup; a
+/// failed fetch keeps the previously cached list.
+pub fn warm_discovered_models_cache(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        load_persisted_discovered_models(&state).await;
+        let normal = std::env::var("ROUTER_MODELS_REFRESH_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n >= 60)
+            .unwrap_or(DEFAULT_REFRESH_SECS);
+        let mut retry = RETRY_INITIAL_SECS.min(normal);
+        loop {
+            // Re-read the snapshot each round so providers added or removed
+            // since the last round are picked up.
+            let providers: Vec<Provider> = state.snapshot.load().providers.iter().cloned().collect();
+            let mut all_ok = true;
+            for provider in &providers {
+                if !discover_logged(&state, provider).await {
+                    all_ok = false;
+                }
+            }
+            persist_discovered_models(&state).await;
+            let wait = if all_ok {
+                retry = RETRY_INITIAL_SECS.min(normal);
+                normal
+            } else {
+                let w = retry;
+                retry = (retry * 2).min(normal);
+                w
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        }
+    });
 }
 
 async fn list_models(
@@ -852,6 +955,12 @@ async fn state_stub(
     // status across all of them, so one provider row still shows one
     // status in the admin UI.
     let entry = crate::core::runtime::worst_provider_state(&s.runtime, &id);
+    // Durable flag: the runtime map is RAM-only (empty after a restart, and
+    // for models that never served a request), so a dead login must also be
+    // read from the DB or it would show as "healthy".
+    let needs_reauth = queries::get_oauth_state(&s.db, &id)
+        .await?
+        .is_some_and(|os| os.needs_reauth_at.is_some());
     let (level, status, until_secs) = match entry {
         Some(st) => {
             let secs = st.unavailable_until.map(|u| {
@@ -867,6 +976,7 @@ async fn state_stub(
         }
         None => (0u8, "healthy", None),
     };
+    let status = if needs_reauth { "needs_reauth" } else { status };
     Ok(Json(json!({
         "provider_id": id,
         "backoff_level": level,

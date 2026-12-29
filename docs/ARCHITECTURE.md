@@ -98,6 +98,44 @@ fine capturing what actually flows through that provider/membership;
 there's no PII scrubbing pass to get subtly wrong. Full design rationale:
 [`docs/superpowers/specs/2026-08-27-dataset-logging-design.md`](superpowers/specs/2026-08-27-dataset-logging-design.md).
 
+### Dataset log pruning
+
+Agent clients resend the whole conversation every turn, so a day's JSONL
+repeats the same prompt prefix once per request (one 450-request day was
+2.3 GB). `src/telemetry/dataset_prune.rs` is a separate, offline step that
+shrinks finished days without touching how logging writes: raw logs stay
+available (e.g. to measure cache hits) until the prune reaches them.
+
+- Per file, requests are grouped by `(user_id, provider_id, model)`; a request
+  whose `messages` (or `input`) start with the previous request's messages is
+  the same conversation. Only the last request of each chain is kept, with a
+  `pruned_request_ids` array listing the ones it replaced. Message-level
+  prefix match only: edited or compacted history starts a new chain (kept).
+  Non-chat and unparseable lines are kept verbatim.
+- Only `<day>.jsonl` of days at least `min_age_days` old (UTC; default 1 =
+  everything before today) and not modified in the last 10 minutes are
+  touched. `.gz` and `.pruned.jsonl` files are ignored. The result is written
+  to a temp file and renamed over the original (or to `<day>.pruned.jsonl`
+  with `keep_original`); a pruned file is recognised by its
+  `pruned_request_ids` field and skipped next time.
+- Before any raw line is dropped, one row per record is saved to the
+  `dataset_cache_stats` table (migration `0012`), so cache behaviour can be
+  analysed after the raw JSONL is gone: request id/time/provider/model/user,
+  prompt size and message count, how much of the prompt repeats an earlier
+  request of the same (user, provider, model) (`prefix_messages`,
+  `prefix_bytes`; counts the shared start even when the history was edited),
+  the `chain_id` of the conversation, tokens from the response's own `usage`
+  block (`input_tokens` incl. cached, `cached_tokens`, `output_tokens`; NULL
+  when there is none) and latency. `request_id` is the primary key with
+  `INSERT OR IGNORE`, and the file is only replaced after the rows are
+  committed, so a failed or repeated run loses and duplicates nothing.
+- On by default, every 24 hours. Settings (`enabled`, `interval_hours`,
+  `min_age_days`, `keep_original`) live in `server_secrets`, are edited on the
+  admin UI's Settings page (`GET/PATCH /admin/settings/dataset-prune`,
+  `POST /admin/settings/dataset-prune/run` for "Prune now") and apply without
+  a restart. The scheduler wakes every 10 minutes and checks the persisted
+  `last_run`, so restarts neither skip nor repeat a run.
+
 ## Users (per-caller credentials)
 
 `/v1/*` can be called by many users, each with their own key, so the

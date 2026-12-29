@@ -321,6 +321,13 @@ fn chat_completions_usage(usage: &Value) -> Option<Value> {
     if cached > 0 {
         out["prompt_tokens_details"] = json!({ "cached_tokens": cached });
     }
+    if let Some(r) = usage
+        .get("output_tokens_details")
+        .and_then(|v| v.get("reasoning_tokens"))
+        .and_then(|v| v.as_i64())
+    {
+        out["completion_tokens_details"] = json!({ "reasoning_tokens": r });
+    }
     Some(out)
 }
 

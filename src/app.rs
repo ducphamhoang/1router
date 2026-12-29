@@ -34,6 +34,7 @@ pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .merge(crate::telemetry::health::routes())
         .route("/", axum::routing::get(landing))
+        .route("/v1/guide", axum::routing::get(guide))
         .merge(admin)
         .merge(proxy);
 
@@ -49,6 +50,25 @@ pub fn build_router(state: AppState) -> Router {
 /// ask the admin for a credential. Static, no secrets, always on.
 async fn landing() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("landing.html"))
+}
+
+/// Public client guide at `GET /v1/guide` (markdown, no auth) so an agent can
+/// read how to use the gateway. Read from disk on every request so the guide
+/// can be edited without a redeploy: `ROUTER_GUIDE_PATH`, default
+/// `1ROUTER-CLIENT-GUIDE.md` in the working directory. Must contain no secrets.
+async fn guide() -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let path = std::env::var("ROUTER_GUIDE_PATH")
+        .unwrap_or_else(|_| "1ROUTER-CLIENT-GUIDE.md".to_string());
+    match tokio::fs::read_to_string(&path).await {
+        Ok(body) => (
+            [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "guide not configured").into_response(),
+    }
 }
 
 #[cfg(test)]

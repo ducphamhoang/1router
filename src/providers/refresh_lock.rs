@@ -4,7 +4,7 @@ use crate::core::error::RefreshError;
 use crate::core::model::Provider;
 use crate::core::state::{AppState, RefreshLocks};
 use crate::providers::adapter::{Credentials, ProviderAdapter};
-use crate::providers::queries::{get_oauth_state, upsert_oauth_tokens};
+use crate::providers::queries::{get_oauth_state, mark_needs_reauth, upsert_oauth_tokens};
 
 pub async fn with_refresh_lock<F, Fut, T>(locks: &RefreshLocks, provider_id: &str, f: F) -> T
 where
@@ -64,7 +64,18 @@ pub async fn refresh_and_persist(
         }
     }
 
-    let new_creds = adapter.refresh_credentials(creds).await?;
+    let new_creds = match adapter.refresh_credentials(creds).await {
+        Ok(c) => c,
+        Err(RefreshError::InvalidGrant) => {
+            // The login is dead - record it durably (every caller of this
+            // function, reactive or background, gets the flag for free).
+            if let Err(e) = mark_needs_reauth(&state.db, &provider.id).await {
+                tracing::warn!(provider = %provider.id, error = %e, "could not persist needs_reauth flag");
+            }
+            return Err(RefreshError::InvalidGrant);
+        }
+        Err(e) => return Err(e),
+    };
     // The old refresh token is already spent upstream, so a failed write here
     // loses the only valid one: retry a transient DB error before giving up.
     let mut attempt = 0;
@@ -363,5 +374,64 @@ mod tests {
         .await
         .expect("rotated refresh token was lost with the dropped caller");
         assert_eq!(persisted.access_token.as_deref(), Some("at-rotated"));
+    }
+
+    struct DeadLoginAdapter;
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for DeadLoginAdapter {
+        async fn build_request(
+            &self,
+            _client_body: &bytes::Bytes,
+            _creds: &Credentials,
+        ) -> Result<reqwest::Request, crate::core::error::AppError> {
+            unimplemented!()
+        }
+        async fn transform_response(
+            &self,
+            _upstream: reqwest::Response,
+            _client_wanted_stream: bool,
+        ) -> Result<axum::response::Response, crate::core::error::AppError> {
+            unimplemented!()
+        }
+        async fn classify_error(
+            &self,
+            _status: axum::http::StatusCode,
+            _headers: &axum::http::HeaderMap,
+        ) -> crate::core::error::ErrorClass {
+            unimplemented!()
+        }
+        fn needs_refresh(&self, _creds: &Credentials) -> bool {
+            true
+        }
+        async fn refresh_credentials(
+            &self,
+            _creds: &Credentials,
+        ) -> Result<Credentials, RefreshError> {
+            Err(RefreshError::InvalidGrant)
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_flags_the_provider_as_needing_reauth() {
+        let state = test_app_state().await;
+        let provider = test_provider();
+        crate::providers::queries::insert_provider(&state.db, &provider)
+            .await
+            .unwrap();
+        crate::providers::queries::upsert_oauth_tokens(
+            &state.db, &provider.id, Some("at"), Some("rt"), None, None, &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let creds = Credentials {
+            access_token: Some("at".into()),
+            refresh_token: Some("rt".into()),
+            ..Default::default()
+        };
+        let res = refresh_and_persist(&state, &provider, &DeadLoginAdapter, &creds).await;
+        assert!(matches!(res, Err(RefreshError::InvalidGrant)));
+        let os = get_oauth_state(&state.db, &provider.id).await.unwrap().unwrap();
+        assert!(os.needs_reauth_at.is_some());
     }
 }

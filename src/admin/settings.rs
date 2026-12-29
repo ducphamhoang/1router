@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::core::config;
 use crate::core::error::AppError;
 use crate::core::state::{AppState, AuthModeOrigin, SecretOrigin};
+use crate::telemetry::dataset_prune::{self, PruneStatus};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -21,6 +22,73 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/admin/settings/security-status", get(get_security_status))
         .route("/admin/settings/images", get(get_images).patch(patch_images))
+        .route(
+            "/admin/settings/dataset-prune",
+            get(get_dataset_prune).patch(patch_dataset_prune),
+        )
+        .route("/admin/settings/dataset-prune/run", post(run_dataset_prune))
+}
+
+#[derive(Debug, Deserialize)]
+struct DatasetPrunePatch {
+    enabled: Option<bool>,
+    interval_hours: Option<u32>,
+    min_age_days: Option<u32>,
+    keep_original: Option<bool>,
+}
+
+async fn get_dataset_prune(State(s): State<AppState>) -> Result<Json<PruneStatus>, AppError> {
+    dataset_prune::status(&s.db)
+        .await
+        .map(Json)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+async fn patch_dataset_prune(
+    State(s): State<AppState>,
+    Json(body): Json<DatasetPrunePatch>,
+) -> Result<Json<PruneStatus>, AppError> {
+    let mut cur = dataset_prune::load_settings(&s.db)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    if let Some(v) = body.enabled {
+        cur.enabled = v;
+    }
+    if let Some(v) = body.keep_original {
+        cur.keep_original = v;
+    }
+    if let Some(v) = body.interval_hours {
+        if !(1..=dataset_prune::MAX_INTERVAL_HOURS).contains(&v) {
+            return Err(AppError::BadRequest(format!(
+                "interval_hours must be between 1 and {}",
+                dataset_prune::MAX_INTERVAL_HOURS
+            )));
+        }
+        cur.interval_hours = v;
+    }
+    if let Some(v) = body.min_age_days {
+        if !(1..=dataset_prune::MAX_MIN_AGE_DAYS).contains(&v) {
+            return Err(AppError::BadRequest(format!(
+                "min_age_days must be between 1 and {}",
+                dataset_prune::MAX_MIN_AGE_DAYS
+            )));
+        }
+        cur.min_age_days = v;
+    }
+    dataset_prune::save_settings(&s.db, &cur)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    get_dataset_prune(State(s)).await
+}
+
+/// Runs one pass now (ignoring `enabled` and the schedule, honouring
+/// `min_age_days`); 409 while another pass is still running.
+async fn run_dataset_prune(State(s): State<AppState>) -> Result<Json<PruneStatus>, AppError> {
+    match dataset_prune::run_once(&s).await {
+        Ok(Some(_)) => get_dataset_prune(State(s)).await,
+        Ok(None) => Err(AppError::Conflict("a prune is already running".to_string())),
+        Err(e) => Err(AppError::Internal(e.to_string())),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

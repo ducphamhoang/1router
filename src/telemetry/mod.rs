@@ -1,5 +1,6 @@
 pub mod cache_trace;
 pub mod dataset_log;
+pub mod dataset_prune;
 pub mod health;
 pub mod limits;
 pub mod logging;

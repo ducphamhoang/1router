@@ -410,6 +410,7 @@ pub async fn upsert_oauth_tokens(
            id_token=excluded.id_token,
            access_expires_at=excluded.access_expires_at,
            provider_data=excluded.provider_data,
+           needs_reauth_at=NULL,
            updated_at=excluded.updated_at",
     )
     .bind(provider_id)
@@ -419,6 +420,21 @@ pub async fn upsert_oauth_tokens(
     .bind(access_expires_at)
     .bind(provider_data.to_string())
     .bind(Utc::now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Flag the provider's login as dead (a refresh was rejected permanently), so
+/// the admin UI shows "needs re-login" even after a restart. Cleared by
+/// [`upsert_oauth_tokens`] when a relogin stores fresh tokens. No-op when the
+/// provider has no `provider_oauth_state` row.
+pub async fn mark_needs_reauth(db: &SqlitePool, provider_id: &str) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE provider_oauth_state SET needs_reauth_at=? WHERE provider_id=? AND needs_reauth_at IS NULL",
+    )
+    .bind(Utc::now())
+    .bind(provider_id)
     .execute(db)
     .await?;
     Ok(())
@@ -508,6 +524,28 @@ mod tests {
             get_provider(&db, "p1").await,
             Err(crate::core::error::AppError::NotFound)
         ));
+    }
+
+    #[tokio::test]
+    async fn needs_reauth_flag_is_set_by_mark_and_cleared_by_new_tokens() {
+        let db = init_pool(":memory:").await.unwrap();
+        let mut p = sample();
+        p.kind = ProviderKind::OauthCodex;
+        insert_provider(&db, &p).await.unwrap();
+        let none = serde_json::json!({});
+        upsert_oauth_tokens(&db, "p1", Some("at"), Some("rt"), None, None, &none).await.unwrap();
+        assert!(get_oauth_state(&db, "p1").await.unwrap().unwrap().needs_reauth_at.is_none());
+
+        mark_needs_reauth(&db, "p1").await.unwrap();
+        let first = get_oauth_state(&db, "p1").await.unwrap().unwrap().needs_reauth_at;
+        assert!(first.is_some());
+        // Marking again keeps the original timestamp.
+        mark_needs_reauth(&db, "p1").await.unwrap();
+        assert_eq!(get_oauth_state(&db, "p1").await.unwrap().unwrap().needs_reauth_at, first);
+
+        // A relogin (fresh tokens) clears it.
+        upsert_oauth_tokens(&db, "p1", Some("at2"), Some("rt2"), None, None, &none).await.unwrap();
+        assert!(get_oauth_state(&db, "p1").await.unwrap().unwrap().needs_reauth_at.is_none());
     }
 
     #[test]

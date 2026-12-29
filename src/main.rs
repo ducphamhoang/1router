@@ -260,6 +260,7 @@ async fn main() -> Result<()> {
     }
     spawn_background_refresh(state.clone());
     router::admin::auth::cleanup::spawn_session_cleanup(state.clone());
+    router::telemetry::dataset_prune::spawn_scheduler(state.clone());
     router::providers::routes::warm_discovered_models_cache(&state);
 
     let router = router::app::build_router(state);

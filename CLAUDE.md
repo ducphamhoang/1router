@@ -42,6 +42,11 @@ new work should branch directly off `master`. See:
   design: `docs/superpowers/specs/2026-08-27-dataset-logging-design.md`,
   plan (7 tasks, done): `docs/superpowers/plans/2026-08-27-dataset-logging-implementation.md`,
   feature overview: `docs/ARCHITECTURE.md#dataset-logging`
+- Dataset log pruning — scheduled offline step (default daily, dashboard-
+  configurable on Settings) that drops requests whose prompt is only a prefix
+  of a later request in the same conversation; logging itself is unchanged.
+  Code `src/telemetry/dataset_prune.rs`, overview:
+  `docs/ARCHITECTURE.md#dataset-log-pruning`
 - Per-model reasoning effort — optional `providers.default_reasoning_effort`
   (+ per-pool-member `pool_members.reasoning_effort_override`, migration
   `0007`), injected as OpenAI `reasoning_effort` / Anthropic

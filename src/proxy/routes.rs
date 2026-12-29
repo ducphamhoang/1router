@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -7,6 +8,7 @@ use serde_json::{json, Value};
 
 use crate::core::model::WireFormat;
 use crate::core::state::AppState;
+use crate::providers::adapter::commandcode::client_session_id;
 use crate::proxy::body::buffer_body;
 use crate::proxy::error_response::wire_error;
 use crate::proxy::flow::handle_proxy;
@@ -33,32 +35,41 @@ fn model_from_body(bytes: &[u8]) -> Option<String> {
 async fn chat_completions(
     State(s): State<AppState>,
     caller: Option<Extension<Caller>>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
-    proxy_entry(s, WireFormat::OpenAi, caller_of(caller), body).await
+    proxy_entry(s, WireFormat::OpenAi, caller_of(caller), client_session_id(&headers), body).await
 }
 
 async fn messages(
     State(s): State<AppState>,
     caller: Option<Extension<Caller>>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
-    proxy_entry(s, WireFormat::Anthropic, caller_of(caller), body).await
+    proxy_entry(s, WireFormat::Anthropic, caller_of(caller), client_session_id(&headers), body).await
 }
 
 async fn responses(
     State(s): State<AppState>,
     caller: Option<Extension<Caller>>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
-    crate::proxy::responses::entry(s, caller_of(caller), body).await
+    crate::proxy::responses::entry(s, caller_of(caller), client_session_id(&headers), body).await
 }
 
 fn caller_of(caller: Option<Extension<Caller>>) -> Caller {
     caller.map(|Extension(c)| c).unwrap_or_default()
 }
 
-async fn proxy_entry(s: AppState, wire: WireFormat, caller: Caller, body: Body) -> Response {
+async fn proxy_entry(
+    s: AppState,
+    wire: WireFormat,
+    caller: Caller,
+    client_session: Option<String>,
+    body: Body,
+) -> Response {
     let cap = s.config.max_body_bytes;
     let bytes = match buffer_body(body, cap).await {
         Ok(b) => b,
@@ -74,7 +85,7 @@ async fn proxy_entry(s: AppState, wire: WireFormat, caller: Caller, body: Body) 
             )
         }
     };
-    handle_proxy(s, wire, pool_id, caller, bytes).await
+    handle_proxy(s, wire, pool_id, caller, client_session, bytes).await
 }
 
 async fn models(State(s): State<AppState>) -> Json<Value> {

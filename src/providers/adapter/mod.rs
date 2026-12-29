@@ -65,19 +65,25 @@ pub fn adapter_for(provider: &Provider, http: reqwest::Client) -> Box<dyn Provid
 }
 
 /// Like `adapter_for_wire`, for a proxied request: `caller` (the credential's
-/// id) scopes the Codex prompt cache so callers never share one.
+/// id) scopes the Codex prompt cache so callers never share one, and
+/// `client_session` is the conversation id the client sent, for Command Code.
 pub fn adapter_for_caller(
     provider: &Provider,
     http: reqwest::Client,
     client_wire: WireFormat,
     caller: Option<&str>,
+    client_session: Option<&str>,
 ) -> Box<dyn ProviderAdapter> {
     match provider.kind {
         ProviderKind::OauthCodex => Box::new(
             codex::CodexAdapter::new(provider.clone(), http, client_wire)
                 .with_cache_scope(caller.unwrap_or_default()),
         ),
-        _ => adapter_for_wire(provider, http, client_wire),
+        ProviderKind::OauthCommandCode => Box::new(
+            commandcode::CommandCodeAdapter::new(provider.clone(), http, client_wire)
+                .with_session(caller.unwrap_or_default(), client_session.map(str::to_string)),
+        ),
+        ProviderKind::Passthrough => adapter_for_wire(provider, http, client_wire),
     }
 }
 

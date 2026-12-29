@@ -674,6 +674,7 @@ async fn translate_reply(
 pub async fn entry(
     s: crate::core::state::AppState,
     caller: crate::users::Caller,
+    client_session: Option<String>,
     body: Body,
 ) -> Response {
     let bytes = match crate::proxy::body::buffer_body(body, s.config.max_body_bytes).await {
@@ -696,6 +697,7 @@ pub async fn entry(
         crate::core::model::WireFormat::OpenAi,
         model.clone(),
         caller,
+        client_session,
         Bytes::from(chat.to_string()),
     )
     .await;

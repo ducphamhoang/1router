@@ -11,7 +11,7 @@ use crate::core::error::{AppError, ErrorClass, RefreshError};
 use crate::core::model::{Provider, WireFormat};
 use crate::core::reasoning;
 use crate::providers::adapter::codex::claude_bridge;
-use crate::providers::adapter::commandcode::transform;
+use crate::providers::adapter::commandcode::{session, transform};
 use crate::providers::adapter::{Credentials, ProviderAdapter};
 use crate::proxy::backoff;
 
@@ -90,6 +90,10 @@ pub struct CommandCodeAdapter {
     /// Which upstream wire shape the in-flight request actually used; see
     /// `UpstreamShape`.
     shape: RwLock<UpstreamShape>,
+    /// Caller id and the client's own session header, for
+    /// `CommandCode-Session-Id`.
+    caller_scope: String,
+    client_session: Option<String>,
 }
 
 impl CommandCodeAdapter {
@@ -100,7 +104,15 @@ impl CommandCodeAdapter {
             client_wire,
             transport: RwLock::new(Transport::Provider),
             shape: RwLock::new(UpstreamShape::OpenAiChat),
+            caller_scope: String::new(),
+            client_session: None,
         }
+    }
+
+    pub fn with_session(mut self, scope: impl Into<String>, client_session: Option<String>) -> Self {
+        self.caller_scope = scope.into();
+        self.client_session = client_session;
+        self
     }
 
     fn shape(&self) -> UpstreamShape {
@@ -129,8 +141,13 @@ fn provider_messages_url() -> String {
         .unwrap_or_else(|_| PROVIDER_MESSAGES_URL.to_string())
 }
 
-fn command_code_headers(builder: reqwest::RequestBuilder, cwd: &str) -> reqwest::RequestBuilder {
+fn command_code_headers(
+    builder: reqwest::RequestBuilder,
+    cwd: &str,
+    session_id: &str,
+) -> reqwest::RequestBuilder {
     builder
+        .header(session::SESSION_HEADER, session_id)
         .header("x-command-code-version", COMMAND_CODE_VERSION)
         .header("x-cli-environment", "production")
         .header(
@@ -154,6 +171,11 @@ impl ProviderAdapter for CommandCodeAdapter {
         // did-the-client-already-choose-an-effort check below (translation
         // can drop the fields that check looks for).
         let original_json = raw_json.clone();
+        let session_id = session::session_id(
+            self.client_session.as_deref(),
+            &original_json,
+            &self.caller_scope,
+        );
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let cwd_string = cwd.to_string_lossy().to_string();
         let access = creds.access_token.as_ref().ok_or_else(|| {
@@ -196,6 +218,7 @@ impl ProviderAdapter for CommandCodeAdapter {
             return command_code_headers(
                 self.http.post(generate_url()).json(&envelope).bearer_auth(access),
                 &cwd_string,
+                &session_id,
             )
             .build()
             .map_err(|e| AppError::Internal(format!("commandcode request build failed: {e}")));
@@ -241,6 +264,7 @@ impl ProviderAdapter for CommandCodeAdapter {
                     .json(&body)
                     .bearer_auth(access),
                 &cwd_string,
+                &session_id,
             )
             .build()
             .map_err(|e| AppError::Internal(format!("commandcode request build failed: {e}")));
@@ -262,6 +286,7 @@ impl ProviderAdapter for CommandCodeAdapter {
                 .json(&provider_body)
                 .bearer_auth(access),
             &cwd_string,
+            &session_id,
         )
         .build()
         .map_err(|e| AppError::Internal(format!("commandcode request build failed: {e}")))
@@ -441,6 +466,7 @@ impl CommandCodeAdapter {
 
 #[cfg(test)]
 mod tests {
+    use crate::providers::adapter::commandcode::client_session_id;
     use super::*;
     use crate::core::error::AppError;
     use crate::core::model::{EffortLevel, Provider, ProviderKind, WireFormat};
@@ -700,6 +726,81 @@ mod tests {
         assert_eq!(sent["messages"].as_array().unwrap().len(), 1);
         assert_eq!(sent["messages"][0]["role"], "user");
         assert_eq!(sent["messages"][0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    // ---- CommandCode-Session-Id -------------------------------------------
+
+    async fn session_of(a: &CommandCodeAdapter, body: serde_json::Value) -> String {
+        let bytes = Bytes::from(serde_json::to_vec(&body).unwrap());
+        let req = a.build_request(&bytes, &creds()).await.unwrap();
+        req.headers()["commandcode-session-id"].to_str().unwrap().to_string()
+    }
+
+    fn chat(turns: &[&str]) -> serde_json::Value {
+        let messages: Vec<_> = turns
+            .iter()
+            .enumerate()
+            .map(|(i, t)| serde_json::json!({"role": if i % 2 == 0 {"user"} else {"assistant"}, "content": t}))
+            .collect();
+        serde_json::json!({"model": "pool", "messages": messages})
+    }
+
+    #[tokio::test]
+    async fn every_upstream_shape_sends_a_session_id() {
+        for (id, model, transport) in [
+            ("cc-sid-chat", "deepseek/deepseek-v4-flash", Transport::Provider),
+            ("cc-sid-msg", "claude-sonnet-5", Transport::Provider),
+            ("cc-sid-gen", "cc-model", Transport::Generate),
+        ] {
+            remember_transport(id, transport);
+            let a = CommandCodeAdapter::new(prov_with_model(id, model), reqwest::Client::new(), WireFormat::OpenAi);
+            assert!(!session_of(&a, chat(&["hi"])).await.is_empty(), "{id}");
+            reset_transport(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn derived_session_id_is_stable_per_conversation_and_caller() {
+        let adapter = |scope: &str| {
+            CommandCodeAdapter::new(prov_with_id("cc-sid"), reqwest::Client::new(), WireFormat::OpenAi)
+                .with_session(scope, None)
+        };
+        let first = session_of(&adapter("u1"), chat(&["hello"])).await;
+        assert_eq!(first, session_of(&adapter("u1"), chat(&["hello", "yo", "more"])).await);
+        assert_ne!(first, session_of(&adapter("u1"), chat(&["other topic"])).await);
+        assert_ne!(first, session_of(&adapter("u2"), chat(&["hello"])).await);
+
+        // A moving `cache_control` breakpoint must not change the id.
+        let blocks = serde_json::json!({"model": "pool", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}
+        ]}]});
+        assert_eq!(first, session_of(&adapter("u1"), blocks).await);
+
+        let keyed = |turn: &str| {
+            let mut b = chat(&[turn]);
+            b["prompt_cache_key"] = "sess-1".into();
+            b
+        };
+        assert_eq!(
+            session_of(&adapter("u1"), keyed("a")).await,
+            session_of(&adapter("u1"), keyed("b")).await
+        );
+    }
+
+    #[tokio::test]
+    async fn client_session_header_wins() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "from-claude-code".parse().unwrap());
+        let a = CommandCodeAdapter::new(prov_with_id("cc-sid-hdr"), reqwest::Client::new(), WireFormat::OpenAi)
+            .with_session("u1", client_session_id(&headers));
+        assert_eq!(session_of(&a, chat(&["hi"])).await, "from-claude-code");
+
+        headers.insert("commandcode-session-id", "explicit".parse().unwrap());
+        assert_eq!(client_session_id(&headers).as_deref(), Some("explicit"));
+
+        let mut oversized = HeaderMap::new();
+        oversized.insert("x-session-id", "a".repeat(257).parse().unwrap());
+        assert_eq!(client_session_id(&oversized), None);
     }
 
     // ---- reasoning-effort default injection -------------------------------

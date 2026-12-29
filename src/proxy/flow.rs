@@ -154,10 +154,11 @@ pub async fn handle_proxy(
     wire: WireFormat,
     pool_id: String,
     caller: Caller,
+    client_session: Option<String>,
     body: Bytes,
 ) -> Response {
     let is_admin = caller.is_admin();
-    let mut resp = handle_proxy_inner(state, wire, pool_id, caller, body).await;
+    let mut resp = handle_proxy_inner(state, wire, pool_id, caller, client_session, body).await;
     if !is_admin {
         strip_debug_headers(resp.headers_mut());
     }
@@ -178,6 +179,7 @@ async fn handle_proxy_inner(
     wire: WireFormat,
     pool_id: String,
     caller: Caller,
+    client_session: Option<String>,
     body: Bytes,
 ) -> Response {
     let snapshot = state.snapshot.load();
@@ -283,7 +285,14 @@ async fn handle_proxy_inner(
         };
 
         let adapter: std::sync::Arc<dyn crate::providers::adapter::ProviderAdapter> =
-            adapter_for_caller(provider, state.http.clone(), wire, caller.user_id.as_deref()).into();
+            adapter_for_caller(
+                provider,
+                state.http.clone(),
+                wire,
+                caller.user_id.as_deref(),
+                client_session.as_deref(),
+            )
+            .into();
 
         let req = match adapter.build_request(&body, &creds).await {
             Ok(r) => r,
